@@ -174,4 +174,167 @@ bot.tree.add_command(painel)
 bot.tree.add_command(config_group)
 bot.tree.add_command(produto)
 bot.tree.add_command(embed_group)
-bot.tree.add_command
+bot.tree.add_command(ticket_group)
+
+@painel.command(name="ticket", description="Criar painel de ticket")
+@app_commands.checks.has_permissions(administrator=True)
+async def painel_ticket(interaction: discord.Interaction):
+    if not config.get("tickets"):
+        await interaction.response.send_message(
+            "Adicione um tipo de ticket primeiro: /ticket adicionar",
+            ephemeral=True
+        )
+        return
+    embed = discord.Embed(
+        title="Central de Atendimento",
+        description="Selecione a categoria de atendimento no menu abaixo.",
+        color=0x2b2d31
+    )
+    await interaction.response.send_message(embed=embed, view=TicketView())
+
+@painel.command(name="vendas", description="Criar painel de vendas")
+@app_commands.checks.has_permissions(administrator=True)
+async def painel_vendas(interaction: discord.Interaction):
+    if not config["produtos"]:
+        await interaction.response.send_message(
+            "Adicione um produto primeiro: /produto adicionar",
+            ephemeral=True
+        )
+        return
+    await interaction.response.send_message(embed=fazer_embed_loja(), view=VendasView())
+
+@config_group.command(name="cargo", description="Definir cargo que atende ticket")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_cargo(interaction: discord.Interaction, cargo: discord.Role):
+    config["cargo"] = cargo.id
+    salvar()
+    await interaction.response.send_message(
+        f"Cargo de suporte: {cargo.mention}",
+        ephemeral=True
+    )
+
+@config_group.command(name="categoria", description="Definir onde os tickets sao criados")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_categoria(interaction: discord.Interaction, categoria: discord.CategoryChannel):
+    config["categoria"] = categoria.id
+    salvar()
+    await interaction.response.send_message(
+        f"Tickets em: {categoria.name}",
+        ephemeral=True
+    )
+
+@config_group.command(name="pix", description="Definir o PIX da loja (unico, fica escondido)")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_pix(interaction: discord.Interaction, chave: str):
+    config["pix"] = chave
+    salvar()
+    await interaction.response.send_message(
+        "PIX da loja salvo! Ele so vai aparecer pra quem clicar em comprar.",
+        ephemeral=True
+    )
+
+@config_group.command(name="banner", description="Colocar banner/imagem no painel de vendas")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_banner(interaction: discord.Interaction, link_da_imagem: str):
+    config["banner"] = link_da_imagem
+    salvar()
+    await interaction.response.send_message(
+        "Banner salvo! Usa /painel vendas de novo pra atualizar.",
+        ephemeral=True
+    )
+
+@config_group.command(name="descricao", description="Mudar a descricao do painel de vendas")
+@app_commands.checks.has_permissions(administrator=True)
+async def config_descricao(interaction: discord.Interaction, texto: str):
+    config["descricao_loja"] = texto
+    salvar()
+    await interaction.response.send_message("Descricao atualizada!", ephemeral=True)
+
+@ticket_group.command(name="adicionar", description="Adicionar um tipo de ticket")
+@app_commands.checks.has_permissions(administrator=True)
+async def ticket_add(interaction: discord.Interaction, nome: str, descricao: str, emoji: str = "🎫"):
+    config["tickets"].append({"nome": nome, "descricao": descricao, "emoji": emoji})
+    salvar()
+    await interaction.response.send_message(
+        f"Ticket adicionado: {emoji} {nome}\nDepois usa /painel ticket de novo pra atualizar.",
+        ephemeral=True
+    )
+
+@ticket_group.command(name="remover", description="Remover um tipo de ticket")
+@app_commands.checks.has_permissions(administrator=True)
+async def ticket_remover(interaction: discord.Interaction, nome: str):
+    antes = len(config["tickets"])
+    nova_lista = []
+    for t in config["tickets"]:
+        if t["nome"].lower() != nome.lower():
+            nova_lista.append(t)
+    config["tickets"] = nova_lista
+    salvar()
+    if len(config["tickets"]) < antes:
+        await interaction.response.send_message("Removido! Usa /painel ticket de novo.", ephemeral=True)
+    else:
+        await interaction.response.send_message("Nao achei.", ephemeral=True)
+
+@ticket_group.command(name="lista", description="Ver todos os tipos de ticket")
+async def ticket_lista(interaction: discord.Interaction):
+    if not config.get("tickets"):
+        await interaction.response.send_message("Nenhum tipo de ticket.", ephemeral=True)
+        return
+    txt = ""
+    for t in config["tickets"]:
+        txt = txt + f"{t.get('emoji', '🎫')} {t['nome']} - {t.get('descricao', '')}\n"
+    await interaction.response.send_message(f"Tipos de ticket:\n{txt}", ephemeral=True)
+
+@ticket_group.command(name="limpar", description="Apagar todos os tipos de ticket pra comecar do zero")
+@app_commands.checks.has_permissions(administrator=True)
+async def ticket_limpar(interaction: discord.Interaction):
+    config["tickets"] = []
+    salvar()
+    await interaction.response.send_message(
+        "Todos os tickets apagados! Agora adiciona os seus com /ticket adicionar",
+        ephemeral=True
+    )
+
+@produto.command(name="adicionar", description="Adicionar um produto")
+@app_commands.checks.has_permissions(administrator=True)
+async def produto_add(interaction: discord.Interaction, nome: str, preco: str, descricao: str = ""):
+    config["produtos"].append({"nome": nome, "preco": preco, "descricao": descricao})
+    salvar()
+    await interaction.response.send_message(
+        f"Adicionado: {nome} - R$ {preco}",
+        ephemeral=True
+    )
+
+@produto.command(name="editar", description="Editar preco, nome ou descricao")
+@app_commands.checks.has_permissions(administrator=True)
+async def produto_editar(interaction: discord.Interaction, nome: str, novo_preco: str = None, novo_nome: str = None, nova_descricao: str = None):
+    prod = None
+    for p in config["produtos"]:
+        if p["nome"].lower() == nome.lower():
+            prod = p
+    if not prod:
+        await interaction.response.send_message("Produto nao achado.", ephemeral=True)
+        return
+    if novo_preco:
+        prod["preco"] = novo_preco
+    if novo_nome:
+        prod["nome"] = novo_nome
+    if nova_descricao is not None:
+        prod["descricao"] = nova_descricao
+    salvar()
+    await interaction.response.send_message(
+        f"Atualizado: {prod['nome']} - R$ {prod['preco']}",
+        ephemeral=True
+    )
+
+@produto.command(name="remover", description="Remover um produto")
+@app_commands.checks.has_permissions(administrator=True)
+async def produto_remover(interaction: discord.Interaction, nome: str):
+    antes = len(config["produtos"])
+    nova_lista = []
+    for p in config["produtos"]:
+        if p["nome"].lower() != nome.lower():
+            nova_lista.append(p)
+    config["produtos"] = nova_lista
+    salvar()
+    if len(config["produtos
