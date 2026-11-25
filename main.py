@@ -35,7 +35,8 @@ style=discord.ButtonStyle.green, custom_id="comprar")
     async def comprovante(self, interaction: discord.Interaction, button: discord.ui.Button):
         await abrir_ticket(interaction, "comprovante", "💸 Comprovante")
 
-    @discord.ui.button(label="🛠️ Suporte", style=discord.ButtonStyle.gray)
+    @discord.ui.button(label="🛠️ Suporte",
+style=discord.ButtonStyle.gray, custom_id="suporte")
     async def suporte(self, interaction: discord.Interaction, button: discord.ui.Button):
         await abrir_ticket(interaction, "suporte", "🛠️ Suporte")
 
