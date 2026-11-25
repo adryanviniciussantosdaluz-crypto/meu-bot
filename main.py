@@ -26,7 +26,8 @@ class TicketView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
 
-    @discord.ui.button(label="🛒 Comprar", style=discord.ButtonStyle.green)
+    @discord.ui.button(label="🛒 Comprar",
+style=discord.ButtonStyle.green)
     async def comprar(self, interaction: discord.Interaction, button: discord.ui.Button):
         await abrir_ticket(interaction, "compra", "🛒 Compra")
 
