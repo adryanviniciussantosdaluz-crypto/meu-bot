@@ -1,354 +1,91 @@
-import discord
+import discord, os, json
 from discord.ext import commands
 from discord import app_commands
-import os
-import json
 
-intents = discord.Intents.all()
-bot = commands.Bot(command_prefix='!', intents=intents)
+bot = commands.Bot(command_prefix='!', intents=discord.Intents.all())
+try:
+    config = json.load(open('config.json'))
+except:
+    config = {'cargo': None, 'categoria': None, 'produtos': [], 'pix': None, 'banner': None, 'descricao': 'Escolha abaixo.', 'tickets': [{'nome': 'Receber produto', 'emoji': '🟢', 'descricao': 'Ja comprei'}, {'nome': 'Suporte', 'emoji': '👤', 'descricao': 'Duvida'}]}
 
-ARQ = 'config.json'
+def save():
+    json.dump(config, open('config.json', 'w'), indent=4)
 
-def carregar():
-    try:
-        with open(ARQ, 'r') as f:
-            return json.load(f)
-    except:
-        return {
-            'cargo': None,
-            'categoria': None,
-            'produtos': [],
-            'pix': None,
-            'banner': None,
-            'descricao_loja': 'Selecione o produto abaixo.',
-            'tickets': [
-                {'nome': 'Receber produto', 'emoji': '🟢', 'descricao': 'Ja comprei'},
-                {'nome': 'Problemas', 'emoji': '⚠️', 'descricao': 'Problema'},
-                {'nome': 'Reembolso', 'emoji': '🤲', 'descricao': 'Reembolso'},
-                {'nome': 'Suporte', 'emoji': '👤', 'descricao': 'Duvida'}
-            ]
-        }
-
-def salvar():
-    with open(ARQ, 'w') as f:
-        json.dump(config, f, indent=4)
-
-config = carregar()
-
-class TicketSelect(discord.ui.Select):
+class TicketSel(discord.ui.Select):
     def __init__(self):
-        opts = []
-        for t in config.get('tickets', []):
-            o = discord.SelectOption(
-                label=t['nome'][:100],
-                description=t.get('descricao', '')[:100],
-                emoji=t.get('emoji', '🎫')
-            )
-            opts.append(o)
-        super().__init__(
-            placeholder='Selecione o ticket',
-            options=opts,
-            custom_id='ticket_select'
-        )
-
-    async def callback(self, interaction):
-        guild = interaction.guild
-        if not config['categoria']:
-            await interaction.response.send_message(
-                'Use /config categoria',
-                ephemeral=True
-            )
-            return
-        categoria = guild.get_channel(config['categoria'])
-        cargo = None
-        if config['cargo']:
-            cargo = guild.get_role(config['cargo'])
-        for ch in guild.text_channels:
-            nome = 'ticket-' + interaction.user.name.lower()
-            if ch.name == nome:
-                await interaction.response.send_message(
-                    'Voce ja tem ticket: ' + ch.mention,
-                    ephemeral=True
-                )
-                return
-        ow = {}
-        ow[guild.default_role] = discord.PermissionOverwrite(
-            view_channel=False
-        )
-        ow[interaction.user] = discord.PermissionOverwrite(
-            view_channel=True,
-            send_messages=True
-        )
-        ow[guild.me] = discord.PermissionOverwrite(
-            view_channel=True,
-            send_messages=True
-        )
-        if cargo:
-            ow[cargo] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True
-            )
-        canal = await guild.create_text_channel(
-            name='ticket-' + interaction.user.name,
-            category=categoria,
-            overwrites=ow
-        )
-        embed = discord.Embed(
-            title='Ticket - ' + self.values[0],
-            description='Ola ' + interaction.user.mention,
-            color=0x2b2d31
-        )
-        texto = interaction.user.mention
-        if cargo:
-            texto = texto + ' ' + cargo.mention
-        await canal.send(
-            content=texto,
-            embed=embed,
-            view=FecharView()
-        )
-        await interaction.response.send_message(
-            'Ticket criado: ' + canal.mention,
-            ephemeral=True
-        )
+        o = [discord.SelectOption(label=t['nome'], description=t['descricao'], emoji=t['emoji']) for t in config['tickets']]
+        super().__init__(placeholder='Abrir ticket', options=o, custom_id='tk')
+    async def callback(self, i):
+        g = i.guild
+        cat = g.get_channel(config['categoria'])
+        cargo = g.get_role(config['cargo']) if config['cargo'] else None
+        ow = {g.default_role: discord.PermissionOverwrite(view_channel=False), i.user: discord.PermissionOverwrite(view_channel=True, send_messages=True), g.me: discord.PermissionOverwrite(view_channel=True, send_messages=True)}
+        if cargo: ow[cargo] = discord.PermissionOverwrite(view_channel=True, send_messages=True)
+        c = await g.create_text_channel(name='ticket-' + i.user.name, category=cat, overwrites=ow)
+        e = discord.Embed(title='Ticket - ' + self.values[0], description='Ola ' + i.user.mention, color=0x2b2d31)
+        await c.send(content=i.user.mention + (' ' + cargo.mention if cargo else ''), embed=e, view=Fechar())
+        await i.response.send_message('Ticket: ' + c.mention, ephemeral=True)
 
 class TicketView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
-        if config.get('tickets'):
-            self.add_item(TicketSelect())
+        self.add_item(TicketSel())
 
-class FecharView(discord.ui.View):
+class Fechar(discord.ui.View):
+    def __init__(self): super().__init__(timeout=None)
+    @discord.ui.button(label='Fechar', style=discord.ButtonStyle.red, custom_id='fechar')
+    async def f(self, i, b):
+        await i.channel.delete()
+
+class VendaSel(discord.ui.Select):
+    def __init__(self):
+        o = [discord.SelectOption(label=p['nome'], description='R$ ' + p['preco'], emoji='🛒') for p in config['produtos']]
+        super().__init__(placeholder='Comprar', options=o, custom_id='vd')
+    async def callback(self, i):
+        p = [x for x in config['produtos'] if x['nome'] == self.values[0]][0]
+        pix = config.get('pix') or 'Sem PIX'
+        await i.response.send_message(f"**{p['nome']}** - R$ {p['preco']}\n{p.get('descricao','')}\n\nPIX (so voce ve): `{pix}`\n1. Pague\n2. Abra ticket Receber produto\n3. Mande comprovante", ephemeral=True)
+
+class VendaView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=None)
+        if config['produtos']: self.add_item(VendaSel())
 
-    @discord.ui.button(
-        label='Fechar Ticket',
-        style=discord.ButtonStyle.red,
-        custom_id='fechar'
-    )
-    async def fechar(self, interaction, button):
-        await interaction.response.send_message('Fechando...')
-        await interaction.channel.delete()
-
-class VendasSelect(discord.ui.Select):
-    def __init__(self):
-        opts = []
-        for p in config['produtos']:
-            desc = 'R$ ' + p['preco']
-            o = discord.SelectOption(
-                label=p['nome'][:100],
-                description=desc[:100],
-                emoji='🛒'
-            )
-            opts.append(o)
-        super().__init__(
-            placeholder='Selecione o produto',
-            options=opts,
-            custom_id='vendas_select'
-        )
-
-    async def callback(self, interaction):
-        prod = None
-        for p in config['produtos']:
-            if p['nome'][:100] == self.values[0]:
-                prod = p
-        pix = config.get('pix')
-        if not pix:
-            pix = 'PIX nao configurado'
-        msg = 'Voce escolheu ' + prod['nome']
-        msg = msg + ' - R$ ' + prod['preco']
-        msg = msg + '\n' + prod.get('descricao', '')
-        msg = msg + '\n\nPIX (so voce ve): ' + pix
-        msg = msg + '\n\n1. Faca o PIX'
-        msg = msg + '\n2. Abra ticket Receber produto'
-        msg = msg + '\n3. Mande o comprovante'
-        await interaction.response.send_message(
-            msg,
-            ephemeral=True
-        )
-
-class VendasView(discord.ui.View):
-    def __init__(self):
-        super().__init__(timeout=None)
-        if config['produtos']:
-            self.add_item(VendasSelect())
-
-def fazer_embed_loja():
-    embed = discord.Embed(
-        title='Loja',
-        description=config.get('descricao_loja', ''),
-        color=0x00ff88
-    )
+def loja_embed():
+    e = discord.Embed(title='Loja', description=config['descricao'], color=0x00ff88)
     for p in config['produtos']:
-        v = 'Preco: R$ ' + p['preco']
-        v = v + '\n' + p.get('descricao', '')
-        embed.add_field(
-            name=p['nome'],
-            value=v,
-            inline=False
-        )
-    if config.get('banner'):
-        embed.set_image(url=config['banner'])
-    return embed
+        e.add_field(name=p['nome'], value=f"R$ {p['preco']}\n{p.get('descricao','')}", inline=False)
+    if config.get('banner'): e.set_image(url=config['banner'])
+    return e
 
-painel = app_commands.Group(
-    name='painel',
-    description='Criar paineis'
-)
-config_group = app_commands.Group(
-    name='config',
-    description='Configurar o bot'
-)
-produto = app_commands.Group(
-    name='produto',
-    description='Gerenciar produtos'
-)
-embed_group = app_commands.Group(
-    name='embed',
-    description='Criar embeds'
-)
-ticket_group = app_commands.Group(
-    name='ticket',
-    description='Gerenciar tickets'
-)
-bot.tree.add_command(painel)
-bot.tree.add_command(config_group)
-bot.tree.add_command(produto)
-bot.tree.add_command(embed_group)
-bot.tree.add_command(ticket_group)
+painel = app_commands.Group(name='painel', description='Paineis')
+cfg = app_commands.Group(name='config', description='Config')
+prod = app_commands.Group(name='produto', description='Produtos')
+emb = app_commands.Group(name='embed', description='Embeds')
+tk = app_commands.Group(name='ticket', description='Tickets')
+for g in [painel, cfg, prod, emb, tk]: bot.tree.add_command(g)
 
-@painel.command(name='ticket', description='Criar painel ticket')
+@painel.command(name='ticket', description='Painel ticket')
 @app_commands.checks.has_permissions(administrator=True)
-async def painel_ticket(interaction):
-    if not config.get('tickets'):
-        await interaction.response.send_message(
-            'Use /ticket adicionar',
-            ephemeral=True
-        )
-        return
-    embed = discord.Embed(
-        title='Central de Atendimento',
-        description='Selecione abaixo.',
-        color=0x2b2d31
-    )
-    await interaction.response.send_message(
-        embed=embed,
-        view=TicketView()
-    )
+async def pt(i):
+    await i.response.send_message(embed=discord.Embed(title='Atendimento', description='Escolha abaixo.', color=0x2b2d31), view=TicketView())
 
-@painel.command(name='vendas', description='Criar painel vendas')
+@painel.command(name='vendas', description='Painel vendas')
 @app_commands.checks.has_permissions(administrator=True)
-async def painel_vendas(interaction):
-    if not config['produtos']:
-        await interaction.response.send_message(
-            'Use /produto adicionar',
-            ephemeral=True
-        )
-        return
-    await interaction.response.send_message(
-        embed=fazer_embed_loja(),
-        view=VendasView()
-    )
+async def pv(i):
+    await i.response.send_message(embed=loja_embed(), view=VendaView())
 
-@config_group.command(name='cargo', description='Definir cargo')
+@cfg.command(name='cargo', description='Cargo suporte')
 @app_commands.checks.has_permissions(administrator=True)
-async def config_cargo(interaction, cargo: discord.Role):
-    config['cargo'] = cargo.id
-    salvar()
-    await interaction.response.send_message(
-        'Cargo salvo: ' + cargo.mention,
-        ephemeral=True
-    )
+async def cc(i, cargo: discord.Role):
+    config['cargo'] = cargo.id; save(); await i.response.send_message('Cargo salvo!', ephemeral=True)
 
-@config_group.command(name='categoria', description='Definir categoria')
+@cfg.command(name='categoria', description='Categoria tickets')
 @app_commands.checks.has_permissions(administrator=True)
-async def config_categoria(interaction, categoria: discord.CategoryChannel):
-    config['categoria'] = categoria.id
-    salvar()
-    await interaction.response.send_message(
-        'Categoria salva: ' + categoria.name,
-        ephemeral=True
-    )
+async def ccat(i, categoria: discord.CategoryChannel):
+    config['categoria'] = categoria.id; save(); await i.response.send_message('Categoria salva!', ephemeral=True)
 
-@config_group.command(name='pix', description='Definir PIX unico')
+@cfg.command(name='pix', description='PIX unico da loja')
 @app_commands.checks.has_permissions(administrator=True)
-async def config_pix(interaction, chave: str):
-    config['pix'] = chave
-    salvar()
-    await interaction.response.send_message(
-        'PIX salvo!',
-        ephemeral=True
-    )
-
-@config_group.command(name='banner', description='Colocar banner')
-@app_commands.checks.has_permissions(administrator=True)
-async def config_banner(interaction, link_da_imagem: str):
-    config['banner'] = link_da_imagem
-    salvar()
-    await interaction.response.send_message(
-        'Banner salvo!',
-        ephemeral=True
-    )
-
-@config_group.command(name='descricao', description='Mudar descricao loja')
-@app_commands.checks.has_permissions(administrator=True)
-async def config_descricao(interaction, texto: str):
-    config['descricao_loja'] = texto
-    salvar()
-    await interaction.response.send_message(
-        'Descricao atualizada!',
-        ephemeral=True
-    )
-
-@ticket_group.command(name='adicionar', description='Adicionar ticket')
-@app_commands.checks.has_permissions(administrator=True)
-async def ticket_add(interaction, nome: str, descricao: str, emoji: str = '🎫'):
-    novo = {'nome': nome, 'descricao': descricao, 'emoji': emoji}
-    config['tickets'].append(novo)
-    salvar()
-    await interaction.response.send_message(
-        'Ticket adicionado: ' + nome,
-        ephemeral=True
-    )
-
-@ticket_group.command(name='remover', description='Remover ticket')
-@app_commands.checks.has_permissions(administrator=True)
-async def ticket_remover(interaction, nome: str):
-    antes = len(config['tickets'])
-    nova = []
-    for t in config['tickets']:
-        if t['nome'].lower() != nome.lower():
-            nova.append(t)
-    config['tickets'] = nova
-    salvar()
-    depois = len(config['tickets'])
-    if depois < antes:
-        await interaction.response.send_message(
-            'Removido!',
-            ephemeral=True
-        )
-    else:
-        await interaction.response.send_message(
-            'Nao achei.',
-            ephemeral=True
-        )
-
-@ticket_group.command(name='lista', description='Ver tickets')
-async def ticket_lista(interaction):
-    if not config.get('tickets'):
-        await interaction.response.send_message(
-            'Nenhum ticket.',
-            ephemeral=True
-        )
-        return
-    txt = ''
-    for t in config['tickets']:
-        txt = txt + t.get('emoji', '') + ' '
-        txt = txt + t['nome'] + ' - '
-        txt = txt + t.get('descricao', '') + '\n'
-    await interaction.response.send_message(
-        'Tickets:\n' + txt,
-        ephemeral=True
-    )
-
-@ticket_group.command(name='limpar', description='
+async def cp(i, chave: str):
+    config['pix'] = chave; save(); await i.response.send_message('PIX salvo! So aparece
