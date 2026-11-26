@@ -565,3 +565,575 @@ class OrderView(discord.ui.View):
 
 
 # ===========================
+# BOTÕES DO PEDIDO
+# ===========================
+
+class OrderView(discord.ui.View):
+    def __init__(self, order_id):
+        super().__init__(timeout=None)
+        self.order_id = order_id
+
+        pay = discord.ui.Button(
+            label="Ir para o Pagamento",
+            emoji="💳",
+            style=discord.ButtonStyle.success,
+            custom_id=f"nexus:order:pay:{order_id}"
+        )
+        edit = discord.ui.Button(
+            label="Editar Quantidade",
+            emoji="✏️",
+            style=discord.ButtonStyle.primary,
+            custom_id=f"nexus:order:quantity:{order_id}"
+        )
+        coupon = discord.ui.Button(
+            label="Usar Cupom",
+            emoji="🏷️",
+            style=discord.ButtonStyle.secondary,
+            custom_id=f"nexus:order:coupon:{order_id}"
+        )
+        cancel = discord.ui.Button(
+            label="Cancelar",
+            emoji="🗑️",
+            style=discord.ButtonStyle.danger,
+            custom_id=f"nexus:order:cancel:{order_id}"
+        )
+        pay.callback = self.pay_callback
+        edit.callback = self.edit_callback
+        coupon.callback = self.coupon_callback
+        cancel.callback = self.cancel_callback
+        self.add_item(pay)
+        self.add_item(edit)
+        self.add_item(coupon)
+        self.add_item(cancel)
+
+    async def pay_callback(self, interaction):
+        order = get_order(self.order_id)
+        if not order or order["user_id"] != interaction.user.id:
+            await interaction.response.send_message("Pedido não encontrado.", ephemeral=True)
+            return
+        if order["status"] != "PENDENTE":
+            await interaction.response.send_message("Esse pedido já foi processado.", ephemeral=True)
+            return
+        if not order["thread_id"]:
+            await interaction.response.send_message("Atendimento do pedido não encontrado.", ephemeral=True)
+            return
+        try:
+            thread = await interaction.guild.fetch_channel(order["thread_id"])
+            await send_pix(thread, order["total"])
+            await interaction.response.send_message(
+                "PIX enviado no atendimento. Faça o pagamento e envie o comprovante.",
+                ephemeral=True
+            )
+        except Exception as error:
+            await interaction.response.send_message(
+                f"Não consegui enviar o PIX: {error}", ephemeral=True
+            )
+
+    async def edit_callback(self, interaction):
+        order = get_order(self.order_id)
+        if not order or order["user_id"] != interaction.user.id:
+            await interaction.response.send_message("Pedido não encontrado.", ephemeral=True)
+            return
+        await interaction.response.send_modal(QuantityModal(self.order_id))
+
+    async def coupon_callback(self, interaction):
+        order = get_order(self.order_id)
+        if not order or order["user_id"] != interaction.user.id:
+            await interaction.response.send_message("Pedido não encontrado.", ephemeral=True)
+            return
+        await interaction.response.send_modal(CouponModal(self.order_id))
+
+    async def cancel_callback(self, interaction):
+        with connect() as con:
+            order = con.execute(
+                "SELECT * FROM orders WHERE id = ?", (self.order_id,)
+            ).fetchone()
+            if not order or order["user_id"] != interaction.user.id:
+                await interaction.response.send_message("Pedido não encontrado.", ephemeral=True)
+                return
+            if order["status"] != "PENDENTE":
+                await interaction.response.send_message(
+                    "Esse pedido já foi processado e não pode ser cancelado por aqui.",
+                    ephemeral=True
+                )
+                return
+
+            product = con.execute(
+                "SELECT * FROM products WHERE id = ?", (order["product_id"],)
+            ).fetchone()
+            if product and product["stock"] != -1:
+                con.execute(
+                    "UPDATE products SET stock = stock + ? WHERE id = ?",
+                    (order["quantity"], product["id"])
+                )
+            con.execute(
+                "UPDATE orders SET status = 'CANCELADO' WHERE id = ?",
+                (self.order_id,)
+            )
+
+        await interaction.response.send_message("Pedido cancelado.", ephemeral=True)
+        try:
+            await interaction.message.edit(view=None)
+        except Exception:
+            pass
+        if order["thread_id"]:
+            try:
+                thread = await interaction.guild.fetch_channel(order["thread_id"])
+                await thread.send("🗑️ Pedido cancelado pelo comprador.")
+                await thread.edit(locked=True, archived=True)
+            except Exception:
+                pass
+
+
+# ============================================================
+# SELEÇÃO DE PRODUTOS
+# ============================================================
+
+class ProductSelect(discord.ui.Select):
+    def __init__(self, products):
+        options = []
+        for product in products[:25]:
+            stock_text = "Ilimitado" if product["stock"] == -1 else f"Estoque: {product['stock']}"
+            options.append(discord.SelectOption(
+                label=product["name"][:100],
+                description=f"{money(product['price'])} • {stock_text}"[:100],
+                value=str(product["id"])
+            ))
+        super().__init__(
+            placeholder="Selecione o produto que deseja comprar",
+            min_values=1,
+            max_values=1,
+            options=options
+        )
+
+    async def callback(self, interaction):
+        product_id = int(self.values[0])
+        await interaction.response.defer(ephemeral=True)
+
+        with connect() as con:
+            product = con.execute(
+                "SELECT * FROM products WHERE id = ? AND active = 1",
+                (product_id,)
+            ).fetchone()
+            if not product:
+                await interaction.followup.send("Produto não encontrado.", ephemeral=True)
+                return
+            if product["stock"] == 0:
+                await interaction.followup.send("Produto sem estoque.", ephemeral=True)
+                return
+            if product["stock"] != -1:
+                con.execute(
+                    "UPDATE products SET stock = stock - 1 WHERE id = ?",
+                    (product_id,)
+                )
+            cursor = con.execute("""
+                INSERT INTO orders(
+                    user_id, product_id, product, product_name, unit_price,
+                    quantity, total, status, created_at
+                ) VALUES(?, ?, ?, ?, ?, 1, ?, 'PENDENTE', ?)
+            """, (
+                interaction.user.id,
+                product_id,
+                product["name"],
+                product["name"],
+                product["price"],
+                product["price"],
+                datetime.now(timezone.utc).isoformat()
+            ))
+            order_id = cursor.lastrowid
+
+        try:
+            thread = await create_private_thread(
+                interaction.guild,
+                interaction.user,
+                f"pedido-{order_id}-{interaction.user.name}",
+                "support_channel"
+            )
+            with connect() as con:
+                con.execute(
+                    "UPDATE orders SET thread_id = ? WHERE id = ?",
+                    (thread.id, order_id)
+                )
+            order = get_order(order_id)
+            order_message = await thread.send(
+                f"{interaction.user.mention} seu pedido foi criado!",
+                embed=order_embed(order),
+                view=OrderView(order_id)
+            )
+            with connect() as con:
+                con.execute(
+                    "UPDATE orders SET order_message_id = ? WHERE id = ?",
+                    (order_message.id, order_id)
+                )
+            await interaction.followup.send(
+                f"Pedido criado com sucesso: {thread.mention}",
+                ephemeral=True
+            )
+        except Exception as error:
+            with connect() as con:
+                if product["stock"] != -1:
+                    con.execute(
+                        "UPDATE products SET stock = stock + 1 WHERE id = ?",
+                        (product_id,)
+                    )
+                con.execute("DELETE FROM orders WHERE id = ?", (order_id,))
+            await interaction.followup.send(
+                f"Não consegui criar o pedido: {error}", ephemeral=True
+            )
+
+
+class ProductSelectView(discord.ui.View):
+    def __init__(self, products):
+        super().__init__(timeout=180)
+        self.add_item(ProductSelect(products))
+
+
+# ============================================================
+# PAINEL DE VENDAS
+# ============================================================
+
+class StorePanelView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Comprar",
+        emoji="🛒",
+        style=discord.ButtonStyle.success,
+        custom_id="nexus:store:buy"
+    )
+    async def buy(self, interaction, button):
+        with connect() as con:
+            products = con.execute(
+                "SELECT * FROM products WHERE active = 1 ORDER BY name"
+            ).fetchall()
+
+        if not products:
+            await interaction.response.send_message(
+                "Ainda não há produtos disponíveis.", ephemeral=True
+            )
+            return
+
+        await interaction.response.send_message(
+            "Escolha o produto que deseja comprar:",
+            view=ProductSelectView(products),
+            ephemeral=True
+        )
+
+
+# ============================================================
+# TICKETS
+# ============================================================
+
+TICKET_OPTIONS = [
+    discord.SelectOption(
+        label="Suporte",
+        description="Preciso de suporte",
+        emoji="🛠️",
+        value="Suporte"
+    ),
+    discord.SelectOption(
+        label="Receber produto",
+        description="Ajuda com um produto ou pedido",
+        emoji="📦",
+        value="Receber produto"
+    ),
+    discord.SelectOption(
+        label="Parcerias",
+        description="Abra seu ticket para parcerias",
+        emoji="🤝",
+        value="Parcerias"
+    ),
+]
+
+
+class TicketCategorySelect(discord.ui.Select):
+    def __init__(self):
+        super().__init__(
+            placeholder="➡️ Clique aqui para ver as opções",
+            min_values=1,
+            max_values=1,
+            options=TICKET_OPTIONS
+        )
+
+    async def callback(self, interaction):
+        category = self.values[0]
+        await interaction.response.defer(ephemeral=True)
+        try:
+            thread = await create_private_thread(
+                interaction.guild,
+                interaction.user,
+                f"{category}-{interaction.user.name}",
+                "ticket_channel"
+            )
+            admin_role = setting("admin_role")
+            role_text = f"<@&{admin_role}>" if admin_role else "Equipe"
+
+            embed = discord.Embed(
+                title=f"🎫 {category}",
+                description=(
+                    f"Olá {interaction.user.mention}!\n\n"
+                    "Seu atendimento foi criado com sucesso. "
+                    "Explique sua solicitação e aguarde um membro da equipe.\n\n"
+                    f"{role_text}, há um novo ticket aguardando atendimento."
+                ),
+                color=discord.Color.blurple()
+            )
+            banner = setting("ticket_welcome_banner")
+            if banner:
+                embed.set_image(url=banner)
+            embed.set_footer(text="Nexus Store • Atendimento privado")
+
+            await thread.send(
+                content=role_text,
+                embed=embed,
+                view=TicketControlsView()
+            )
+            await interaction.followup.send(
+                f"Seu ticket foi criado: {thread.mention}",
+                ephemeral=True
+            )
+        except Exception as error:
+            await interaction.followup.send(
+                f"Não consegui abrir o ticket: {error}", ephemeral=True
+            )
+
+
+class TicketMenuView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+        self.add_item(TicketCategorySelect())
+
+
+class TicketControlsView(discord.ui.View):
+    def __init__(self):
+        super().__init__(timeout=None)
+
+    @discord.ui.button(
+        label="Notificar",
+        emoji="🔔",
+        style=discord.ButtonStyle.primary,
+        custom_id="nexus:ticket:notify"
+    )
+    async def notify(self, interaction, button):
+        if not is_admin(interaction.user):
+            await interaction.response.send_message(
+                "Somente a equipe pode notificar.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "🔔 A equipe foi notificada neste ticket."
+        )
+
+    @discord.ui.button(
+        label="Assumir Ticket",
+        emoji="🎟️",
+        style=discord.ButtonStyle.secondary,
+        custom_id="nexus:ticket:claim"
+    )
+    async def claim(self, interaction, button):
+        if not is_admin(interaction.user):
+            await interaction.response.send_message(
+                "Somente a equipe pode assumir tickets.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            f"👤 Ticket assumido por {interaction.user.mention}."
+        )
+
+    @discord.ui.button(
+        label="Deletar e Salvar",
+        emoji="🗑️",
+        style=discord.ButtonStyle.danger,
+        custom_id="nexus:ticket:close"
+    )
+    async def close(self, interaction, button):
+        if not is_admin(interaction.user):
+            await interaction.response.send_message(
+                "Somente a equipe pode fechar tickets.", ephemeral=True
+            )
+            return
+        await interaction.response.send_message(
+            "🔒 Ticket fechado e arquivado. O histórico permanece salvo no Discord."
+        )
+        try:
+            await interaction.channel.edit(locked=True, archived=True)
+        except Exception as error:
+            print("Erro ao arquivar ticket:", repr(error))
+
+
+# ============================================================
+# EVENTOS E TRATAMENTO DE ERROS
+# ============================================================
+
+@bot.event
+async def on_ready():
+    initialize()
+    bot.add_view(StorePanelView())
+    bot.add_view(TicketMenuView())
+    bot.add_view(TicketControlsView())
+
+    # Reativa os botões de pedidos pendentes após reiniciar o bot.
+    with connect() as con:
+        pending = con.execute(
+            "SELECT id FROM orders WHERE status = 'PENDENTE'"
+        ).fetchall()
+    for row in pending:
+        bot.add_view(OrderView(row["id"]))
+
+    try:
+        if GUILD_ID:
+            guild = discord.Object(id=int(GUILD_ID))
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
+        else:
+            await bot.tree.sync()
+        print("Comandos sincronizados!")
+    except Exception as error:
+        print("Erro ao sincronizar comandos:", repr(error))
+
+    print(f"Nexus Store online: {bot.user}")
+
+
+@bot.tree.error
+async def on_app_command_error(interaction, error):
+    original = getattr(error, "original", error)
+    if isinstance(error, app_commands.CheckFailure):
+        message = str(error) or "Você não tem permissão para usar este comando."
+    else:
+        print("Erro em comando:", repr(original))
+        message = "Ocorreu um erro. Confira as permissões e os logs do Railway."
+
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+    except Exception:
+        pass
+
+
+# ============================================================
+# CONFIGURAÇÕES
+# ============================================================
+
+@bot.tree.command(name="configurar_canais", description="Configurar canais e cargo da equipe")
+@admin_check()
+async def configurar_canais(
+    interaction: discord.Interaction,
+    canal_vendas: discord.TextChannel,
+    canal_tickets: discord.TextChannel,
+    cargo_equipe: discord.Role
+):
+    save_setting("support_channel", canal_vendas.id)
+    save_setting("ticket_channel", canal_tickets.id)
+    save_setting("admin_role", cargo_equipe.id)
+    await interaction.response.send_message(
+        "✅ Configurações salvas!\n"
+        f"Canal de pedidos: {canal_vendas.mention}\n"
+        f"Canal de tickets: {canal_tickets.mention}\n"
+        f"Cargo da equipe: {cargo_equipe.mention}",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="configurar_pix", description="Cadastrar chave PIX da loja")
+@admin_check()
+async def configurar_pix(
+    interaction: discord.Interaction,
+    chave: str,
+    titular: str,
+    cidade: str = "ARACAJU"
+):
+    if not 1 <= len(chave.strip()) <= 100:
+        await interaction.response.send_message("Chave PIX inválida.", ephemeral=True)
+        return
+    if not 1 <= len(titular.strip()) <= 25:
+        await interaction.response.send_message(
+            "O titular deve ter entre 1 e 25 caracteres.", ephemeral=True
+        )
+        return
+    if not 1 <= len(cidade.strip()) <= 15:
+        await interaction.response.send_message(
+            "A cidade deve ter entre 1 e 15 caracteres.", ephemeral=True
+        )
+        return
+
+    save_setting("pix_key", chave.strip())
+    save_setting("pix_holder", titular.strip())
+    save_setting("pix_city", cidade.strip().upper())
+    await interaction.response.send_message(
+        "✅ PIX cadastrado. O bot enviará somente o código copia e cola, sem QR Code.",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="ver_pix", description="Consultar PIX cadastrado")
+@admin_check()
+async def ver_pix(interaction):
+    key = setting("pix_key")
+    holder = setting("pix_holder")
+    if not key:
+        await interaction.response.send_message(
+            "Nenhuma chave PIX cadastrada.", ephemeral=True
+        )
+        return
+    await interaction.response.send_message(
+        f"**Chave:** `{key}`\n**Titular:** {holder}",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="remover_pix", description="Remover chave PIX")
+@admin_check()
+async def remover_pix(interaction):
+    with connect() as con:
+        con.execute("""
+            DELETE FROM settings
+            WHERE key IN ('pix_key', 'pix_holder', 'pix_city')
+        """)
+    await interaction.response.send_message("PIX removido.", ephemeral=True)
+
+
+# ============================================================
+# PRODUTOS E ESTOQUE
+# ============================================================
+
+@bot.tree.command(name="produto", description="Cadastrar ou atualizar produto")
+@admin_check()
+async def produto(
+    interaction: discord.Interaction,
+    nome: str,
+    preco: str,
+    descricao: str = "",
+    estoque: int = -1
+):
+    if estoque < -1:
+        await interaction.response.send_message(
+            "Estoque inválido. Use -1 para ilimitado.", ephemeral=True
+        )
+        return
+    try:
+        cents = parse_price(preco)
+    except (ValueError, InvalidOperation) as error:
+        await interaction.response.send_message(str(error), ephemeral=True)
+        return
+
+    with connect() as con:
+        con.execute("""
+            INSERT INTO products(name, price, description, stock, active)
+            VALUES(?, ?, ?, ?, 1)
+            ON CONFLICT(name) DO UPDATE SET
+                price = excluded.price,
+                description = excluded.description,
+                stock = excluded.stock,
+                active = 1
+        """, (nome.strip(), cents, descricao[:1000], estoque))
+
+    await interaction.response.send_message(
+        f"✅ Produto **{nome}** salvo!\nPreço: {money(cents)}",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="listar_p
