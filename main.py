@@ -1112,11 +1112,15 @@ async def produto(
         await interaction.response.send_message(
             "Estoque inválido. Use -1 para ilimitado.", ephemeral=True
         )
-        return
+        
+    return
     try:
         cents = parse_price(preco)
     except (ValueError, InvalidOperation) as error:
-        await interaction.response.send_message(str(error), ephemeral=True)
+        await interaction.response.send_message(
+            str(error),
+            ephemeral=True
+        )
         return
 
     with connect() as con:
@@ -1133,12 +1137,15 @@ async def produto(
     await interaction.response.send_message(
         f"✅ Produto **{nome}** salvo!\nPreço: {money(cents)}",
         ephemeral=True
+    )
 
 
-@bot.tree.command(name="listar_paineis", description="Lista todos os paineis")
+@bot.tree.command(
+    name="listar_paineis",
+    description="Lista todos os paineis"
+)
 async def listar_paineis(interaction: discord.Interaction):
     await interaction.response.send_message(
         "Comando executado com sucesso!",
         ephemeral=True
     )
-
