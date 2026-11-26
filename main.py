@@ -1113,8 +1113,8 @@ async def produto(
             "Estoque inválido. Use -1 para ilimitado.", ephemeral=True
         )
         return
-        
-    return
+          
+
     try:
         cents = parse_price(preco)
     except (ValueError, InvalidOperation) as error:
