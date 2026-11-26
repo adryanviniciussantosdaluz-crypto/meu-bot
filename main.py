@@ -1108,7 +1108,7 @@ async def produto(
     descricao: str = "",
     estoque: int = -1
 ):
-            if estoque < -1:
+    if estoque < -1:
         await interaction.response.send_message(
             "Estoque inválido. Use -1 para ilimitado.", ephemeral=True
         )
