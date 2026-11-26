@@ -1,17 +1,13 @@
 
 import os
-import io
 import re
 import sqlite3
-import asyncio
 import unicodedata
-from datetime import datetime
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_UP
 
 import discord
 from discord.ext import commands
 from discord import app_commands
-import qrcode
 
 # ==========================================
 # NEXUS STORE BOT
@@ -86,17 +82,23 @@ def save_setting(key, value):
         """, (key, str(value)))
 
 
-def money(value):
-    return f"R$ {value / 100:.2f}".replace(".", ",")
+def money(cents):
+    return f"R$ {cents / 100:.2f}".replace(".", ",")
 
 
 def parse_price(value):
     value = value.replace("R$", "").replace(" ", "")
+
     if "," in value:
         value = value.replace(".", "").replace(",", ".")
-    price = Decimal(value).quantize(Decimal("0.01"))
+
+    price = Decimal(value).quantize(
+        Decimal("0.01"), rounding=ROUND_HALF_UP
+    )
+
     if price <= 0:
         raise ValueError("Preço inválido.")
+
     return int(price * 100)
 
 
@@ -108,9 +110,9 @@ def is_admin(member):
         return True
 
     role_id = setting("admin_role")
+
     return bool(
-        role_id and
-        any(r.id == int(role_id) for r in member.roles)
+        role_id and any(role.id == int(role_id) for role in member.roles)
     )
 
 
@@ -121,11 +123,12 @@ def admin_check():
                 "Você não tem permissão para usar este comando."
             )
         return True
+
     return app_commands.check(check)
 
 
 # ==========================================
-# SISTEMA PIX
+# SISTEMA PIX SEM QR CODE
 # ==========================================
 
 def tlv(tag, value):
@@ -183,7 +186,7 @@ def pix_payload(key, holder, city, cents):
     return payload + crc16(payload)
 
 
-async def send_pix(channel, cents, ephemeral=False):
+def create_pix_embed(cents):
     key = setting("pix_key")
     holder = setting("pix_holder")
     city = setting("pix_city", "ARACAJU")
@@ -193,41 +196,37 @@ async def send_pix(channel, cents, ephemeral=False):
 
     payload = pix_payload(key, holder, city, cents)
 
-    qr = qrcode.make(payload)
-    buffer = io.BytesIO()
-    qr.save(buffer, format="PNG")
-    buffer.seek(0)
-
-    file = discord.File(buffer, filename="pix.png")
-
     embed = discord.Embed(
-        title="Pagamento PIX",
+        title="💠 PAGAMENTO PIX",
         description=(
             f"**Valor:** {money(cents)}\n"
             f"**Titular:** {holder}\n"
-            f"**Chave:** `{key}`\n\n"
-            "Escaneie o QR Code ou copie o código abaixo.\n"
-            "Depois envie o comprovante neste atendimento."
+            f"**Chave PIX:** `{key}`\n\n"
+            "Copie o código abaixo e cole no aplicativo "
+            "do seu banco.\n\n"
+            "Após realizar o pagamento, envie o comprovante."
         ),
         color=discord.Color.blurple()
     )
 
-    embed.set_image(url="attachment://pix.png")
     embed.add_field(
-        name="PIX copia e cola",
+        name="📋 PIX COPIA E COLA",
         value=f"```{payload}```",
         inline=False
     )
 
-    await channel.send(
-        embed=embed,
-        file=file,
-        ephemeral=ephemeral
-    )
+    embed.set_footer(text="Nexus Store | Pagamento")
+
+    return embed
+
+
+async def send_pix(channel, cents):
+    embed = create_pix_embed(cents)
+    await channel.send(embed=embed)
 
 
 # ==========================================
-# ATENDIMENTO POR TÓPICOS
+# ATENDIMENTO
 # ==========================================
 
 async def create_thread(guild, user, name):
@@ -253,7 +252,7 @@ async def create_thread(guild, user, name):
     except Exception:
         await thread.delete()
         raise ValueError(
-            "Não consegui adicionar o comprador ao tópico. "
+            "Não consegui adicionar o comprador ao atendimento. "
             "Confira as permissões do bot."
         )
 
@@ -287,7 +286,7 @@ class StorePanel(discord.ui.View):
 
             await thread.send(
                 f"Olá {interaction.user.mention}!\n\n"
-                "**Bem-vindo à Nexus Store!**\n"
+                "**Bem-vindo à Nexus Store!**\n\n"
                 "Use `/listar_produtos` para consultar os produtos.\n"
                 "Use `/comprar` para realizar seu pedido.\n"
                 "Use `/fechar` para encerrar o atendimento."
@@ -300,7 +299,7 @@ class StorePanel(discord.ui.View):
 
         except Exception as error:
             await interaction.followup.send(
-                str(error), ephemeral=True
+                f"Erro: {error}", ephemeral=True
             )
 
 
@@ -309,47 +308,58 @@ class StorePanel(discord.ui.View):
 # ==========================================
 
 @bot.event
-async def on_ready():
+async def setup_hook():
     initialize()
     bot.add_view(StorePanel())
 
-    try:
-        if GUILD_ID:
-            guild = discord.Object(id=int(GUILD_ID))
-            bot.tree.copy_global_to(guild=guild)
-            await bot.tree.sync(guild=guild)
-        else:
-            await bot.tree.sync()
+    if GUILD_ID:
+        guild = discord.Object(id=int(GUILD_ID))
+        bot.tree.copy_global_to(guild=guild)
+        await bot.tree.sync(guild=guild)
+    else:
+        await bot.tree.sync()
 
-        print("Comandos sincronizados!")
+    print("Comandos sincronizados!")
 
-    except Exception as error:
-        print("Erro de sincronização:", error)
 
+@bot.event
+async def on_ready():
     print(f"Nexus Store online: {bot.user}")
 
 
+# ==========================================
+# TRATAMENTO DE ERROS
+# ==========================================
+
 @bot.tree.error
 async def command_error(interaction, error):
-    message = str(error)
-
     if isinstance(error, app_commands.CheckFailure):
-        message = str(error) or "Sem permissão."
+        message = str(error) or "Você não tem permissão."
     else:
-        print(repr(error))
-        message = "Erro ao executar comando. Verifique as permissões."
+        print("Erro:", repr(error))
+        message = "Erro ao executar comando. Verifique os logs."
 
-    if interaction.response.is_done():
-        await interaction.followup.send(message, ephemeral=True)
-    else:
-        await interaction.response.send_message(message, ephemeral=True)
+    try:
+        if interaction.response.is_done():
+            await interaction.followup.send(
+                message, ephemeral=True
+            )
+        else:
+            await interaction.response.send_message(
+                message, ephemeral=True
+            )
+    except discord.HTTPException:
+        pass
 
 
 # ==========================================
 # CONFIGURAÇÕES
 # ==========================================
 
-@bot.tree.command(name="configurar", description="Configurar atendimento e equipe")
+@bot.tree.command(
+    name="configurar",
+    description="Configurar canal e equipe"
+)
 @admin_check()
 async def configurar(
     interaction: discord.Interaction,
@@ -365,7 +375,10 @@ async def configurar(
     )
 
 
-@bot.tree.command(name="configurar_pix", description="Configurar chave PIX")
+@bot.tree.command(
+    name="configurar_pix",
+    description="Configurar chave PIX"
+)
 @admin_check()
 async def configurar_pix(
     interaction: discord.Interaction,
@@ -373,30 +386,40 @@ async def configurar_pix(
     titular: str,
     cidade: str = "ARACAJU"
 ):
+    chave = chave.strip()
+    titular = titular.strip()
+    cidade = cidade.strip()
+
     if not 1 <= len(chave) <= 100:
         await interaction.response.send_message(
             "Chave inválida.", ephemeral=True
         )
         return
 
-    if not 1 <= len(titular) <= 25 or not 1 <= len(cidade) <= 15:
+    if not 1 <= len(titular) <= 25:
         await interaction.response.send_message(
-            "Titular ou cidade com tamanho inválido.",
+            "O titular deve ter até 25 caracteres.",
             ephemeral=True
         )
         return
 
-    save_setting("pix_key", chave.strip())
-    save_setting("pix_holder", titular.strip())
-    save_setting("pix_city", cidade.strip())
+    if not 1 <= len(cidade) <= 15:
+        await interaction.response.send_message(
+            "A cidade deve ter até 15 caracteres.",
+            ephemeral=True
+        )
+        return
+
+    save_setting("pix_key", chave)
+    save_setting("pix_holder", titular)
+    save_setting("pix_city", cidade)
 
     await interaction.response.send_message(
-        "✅ Chave PIX configurada com sucesso!",
-        ephemeral=True
+        "✅ PIX configurado!", ephemeral=True
     )
 
 
-@bot.tree.command(name="ver_pix", description="Consultar PIX cadastrado")
+@bot.tree.command(name="ver_pix", description="Consultar PIX")
 @admin_check()
 async def ver_pix(interaction):
     key = setting("pix_key")
@@ -429,21 +452,20 @@ async def remover_pix(interaction):
 
 
 @bot.tree.command(name="pix", description="Gerar cobrança PIX")
-async def pix(
-    interaction: discord.Interaction,
-    valor: str
-):
+async def pix(interaction, valor: str):
     try:
         cents = parse_price(valor)
-        await interaction.response.defer(ephemeral=True)
-        await send_pix(interaction.followup, cents, ephemeral=True)
+        embed = create_pix_embed(cents)
+
+        await interaction.response.send_message(
+            embed=embed,
+            ephemeral=True
+        )
 
     except Exception as error:
-        message = f"Erro: {error}"
-        if interaction.response.is_done():
-            await interaction.followup.send(message, ephemeral=True)
-        else:
-            await interaction.response.send_message(message, ephemeral=True)
+        await interaction.response.send_message(
+            f"Erro: {error}", ephemeral=True
+        )
 
 
 # ==========================================
@@ -453,7 +475,7 @@ async def pix(
 @bot.tree.command(name="produto", description="Cadastrar produto")
 @admin_check()
 async def produto(
-    interaction: discord.Interaction,
+    interaction,
     nome: str,
     preco: str,
     descricao: str = "",
@@ -461,7 +483,8 @@ async def produto(
 ):
     if estoque < -1:
         await interaction.response.send_message(
-            "Estoque inválido.", ephemeral=True
+            "Estoque inválido. Use -1 para ilimitado.",
+            ephemeral=True
         )
         return
 
@@ -473,21 +496,28 @@ async def produto(
         )
         return
 
-    with connect() as con:
-        con.execute("""
-        INSERT INTO products(name,price,description,stock)
-        VALUES(?,?,?,?)
-        ON CONFLICT(name) DO UPDATE SET
-        price=excluded.price,
-        description=excluded.description,
-        stock=excluded.stock
-        """, (nome, cents, descricao, estoque))
+    try:
+        with connect() as con:
+            con.execute("""
+            INSERT INTO products(name,price,description,stock)
+            VALUES(?,?,?,?)
+            ON CONFLICT(name) DO UPDATE SET
+            price=excluded.price,
+            description=excluded.description,
+            stock=excluded.stock
+            """, (nome, cents, descricao, estoque))
 
-    await interaction.response.send_message(
-        f"Produto **{nome}** cadastrado!\n"
-        f"Preço: {money(cents)}",
-        ephemeral=True
-    )
+        await interaction.response.send_message(
+            f"Produto **{nome}** cadastrado!\n"
+            f"Preço: {money(cents)}",
+            ephemeral=True
+        )
+
+    except sqlite3.Error as error:
+        await interaction.response.send_message(
+            f"Erro no banco de dados: {error}",
+            ephemeral=True
+        )
 
 
 @bot.tree.command(name="listar_produtos", description="Listar produtos")
@@ -504,7 +534,7 @@ async def listar_produtos(interaction):
         return
 
     embed = discord.Embed(
-        title="NEXUS STORE",
+        title="🛍️ NEXUS STORE",
         description="Confira nossos produtos:",
         color=discord.Color.blurple()
     )
@@ -524,13 +554,14 @@ async def listar_produtos(interaction):
 @bot.tree.command(name="estoque", description="Alterar estoque")
 @admin_check()
 async def estoque(
-    interaction: discord.Interaction,
+    interaction,
     nome: str,
     quantidade: int
 ):
     if quantidade < -1:
         await interaction.response.send_message(
-            "Use -1 para estoque ilimitado.", ephemeral=True
+            "Use -1 para estoque ilimitado.",
+            ephemeral=True
         )
         return
 
@@ -552,13 +583,13 @@ async def estoque(
 
 
 # ==========================================
-# PAINEL
+# PAINEL DE VENDAS
 # ==========================================
 
-@bot.tree.command(name="painel", description="Publicar painel de vendas")
+@bot.tree.command(name="painel", description="Publicar painel")
 @admin_check()
 async def painel(
-    interaction: discord.Interaction,
+    interaction,
     titulo: str = "Nexus Store",
     descricao: str = "Clique abaixo para comprar.",
     banner: str = ""
@@ -572,30 +603,39 @@ async def painel(
     if banner:
         if not banner.startswith(("https://", "http://")):
             await interaction.response.send_message(
-                "Informe um link de imagem válido.", ephemeral=True
+                "Informe um link de imagem válido.",
+                ephemeral=True
             )
             return
+
         embed.set_image(url=banner)
 
     embed.set_footer(text="Nexus Store | Atendimento")
 
-    await interaction.channel.send(
-        embed=embed,
-        view=StorePanel()
-    )
+    try:
+        await interaction.channel.send(
+            embed=embed,
+            view=StorePanel()
+        )
 
-    await interaction.response.send_message(
-        "Painel publicado!", ephemeral=True
-    )
+        await interaction.response.send_message(
+            "Painel publicado!", ephemeral=True
+        )
+
+    except discord.HTTPException:
+        await interaction.response.send_message(
+            "Não consegui publicar o painel.",
+            ephemeral=True
+        )
 
 
 # ==========================================
 # COMPRAS
 # ==========================================
 
-@bot.tree.command(name="comprar", description="Comprar um produto")
+@bot.tree.command(name="comprar", description="Comprar produto")
 async def comprar(
-    interaction: discord.Interaction,
+    interaction,
     produto: str,
     quantidade: app_commands.Range[int, 1, 99] = 1
 ):
@@ -603,44 +643,63 @@ async def comprar(
 
     if not setting("pix_key"):
         await interaction.followup.send(
-            "A loja ainda não configurou o PIX.", ephemeral=True
+            "A loja ainda não configurou o PIX.",
+            ephemeral=True
         )
         return
 
-    with connect() as con:
-        p = con.execute(
-            "SELECT * FROM products WHERE name=? COLLATE NOCASE",
-            (produto,)
-        ).fetchone()
-
-        if not p:
-            await interaction.followup.send(
-                "Produto não encontrado.", ephemeral=True
-            )
-            return
-
-        if p["stock"] != -1 and p["stock"] < quantidade:
-            await interaction.followup.send(
-                "Estoque insuficiente.", ephemeral=True
-            )
-            return
-
-        total = p["price"] * quantidade
-
-        if p["stock"] != -1:
-            con.execute(
-                "UPDATE products SET stock=stock-? WHERE id=?",
-                (quantidade, p["id"])
-            )
-
-        cursor = con.execute("""
-        INSERT INTO orders(user_id,product,quantity,total)
-        VALUES(?,?,?,?)
-        """, (interaction.user.id, p["name"], quantidade, total))
-
-        order_id = cursor.lastrowid
+    order_id = None
+    p = None
 
     try:
+        with connect() as con:
+            p = con.execute(
+                "SELECT * FROM products WHERE name=? COLLATE NOCASE",
+                (produto,)
+            ).fetchone()
+
+            if not p:
+                await interaction.followup.send(
+                    "Produto não encontrado.",
+                    ephemeral=True
+                )
+                return
+
+            if p["stock"] != -1 and p["stock"] < quantidade:
+                await interaction.followup.send(
+                    "Estoque insuficiente.",
+                    ephemeral=True
+                )
+                return
+
+            total = p["price"] * quantidade
+
+            if p["stock"] != -1:
+                result = con.execute(
+                    "UPDATE products SET stock=stock-? "
+                    "WHERE id=? AND stock>=?",
+                    (quantidade, p["id"], quantidade)
+                )
+
+                if result.rowcount == 0:
+                    await interaction.followup.send(
+                        "Estoque insuficiente.",
+                        ephemeral=True
+                    )
+                    return
+
+            cursor = con.execute("""
+            INSERT INTO orders(user_id,product,quantity,total)
+            VALUES(?,?,?,?)
+            """, (
+                interaction.user.id,
+                p["name"],
+                quantidade,
+                total
+            ))
+
+            order_id = cursor.lastrowid
+
         thread = await create_thread(
             interaction.guild,
             interaction.user,
@@ -655,7 +714,7 @@ async def comprar(
 
         await thread.send(
             f"{interaction.user.mention}\n"
-            f"**PEDIDO #{order_id}**\n\n"
+            f"**🛒 PEDIDO #{order_id}**\n\n"
             f"Produto: {p['name']}\n"
             f"Quantidade: {quantidade}\n"
             f"Total: **{money(total)}**\n\n"
@@ -670,15 +729,18 @@ async def comprar(
         )
 
     except Exception as error:
-        with connect() as con:
-            if p["stock"] != -1:
+        if order_id is not None:
+            with connect() as con:
                 con.execute(
-                    "UPDATE products SET stock=stock+? WHERE id=?",
-                    (quantidade, p["id"])
+                    "DELETE FROM orders WHERE id=? AND status='PENDENTE'",
+                    (order_id,)
                 )
-            con.execute(
-                "DELETE FROM orders WHERE id=?", (order_id,)
-            )
+
+                if p and p["stock"] != -1:
+                    con.execute(
+                        "UPDATE products SET stock=stock+? WHERE id=?",
+                        (quantidade, p["id"])
+                    )
 
         await interaction.followup.send(
             f"Não consegui criar o pedido: {error}",
@@ -692,13 +754,11 @@ async def comprar(
 
 @bot.tree.command(name="aprovar", description="Aprovar pagamento")
 @admin_check()
-async def aprovar(
-    interaction: discord.Interaction,
-    pedido_id: int
-):
+async def aprovar(interaction, pedido_id: int):
     with connect() as con:
         order = con.execute(
-            "SELECT * FROM orders WHERE id=?", (pedido_id,)
+            "SELECT * FROM orders WHERE id=?",
+            (pedido_id,)
         ).fetchone()
 
         if not order:
@@ -708,48 +768,4 @@ async def aprovar(
             return
 
         if order["status"] != "PENDENTE":
-            await interaction.response.send_message(
-                "Pedido já processado.", ephemeral=True
-            )
-            return
-
-        con.execute(
-            "UPDATE orders SET status='APROVADO' WHERE id=?",
-            (pedido_id,)
-        )
-
-    await interaction.response.send_message(
-        f"Pedido #{pedido_id} aprovado!", ephemeral=True
-    )
-
-    if order["thread_id"]:
-        try:
-            thread = await interaction.guild.fetch_channel(
-                order["thread_id"]
-            )
-            await thread.send(
-                "✅ Pagamento confirmado pela equipe!"
-            )
-        except (discord.NotFound, discord.Forbidden):
-            pass
-
-
-@bot.tree.command(name="rejeitar", description="Rejeitar pagamento")
-@admin_check()
-async def rejeitar(
-    interaction: discord.Interaction,
-    pedido_id: int,
-    motivo: str = "Pagamento não confirmado"
-):
-    with connect() as con:
-        order = con.execute(
-            "SELECT * FROM orders WHERE id=?", (pedido_id,)
-        ).fetchone()
-
-        
-        if not order or order["status"] != "PENDENTE":
-            await interaction.response.send_message(
-                "Pedido não encontrado ou já processado.",
-                ephemeral=True
-            )
-            return
+  
