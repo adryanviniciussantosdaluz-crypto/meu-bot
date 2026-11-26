@@ -746,6 +746,10 @@ async def rejeitar(
             "SELECT * FROM orders WHERE id=?", (pedido_id,)
         ).fetchone()
 
+        
         if not order or order["status"] != "PENDENTE":
             await interaction.response.send_message(
-                "Pedido não enco
+                "Pedido não encontrado ou já processado.",
+                ephemeral=True
+            )
+            return
