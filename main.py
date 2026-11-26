@@ -796,3 +796,5 @@ async def aprovar(interaction, pedido_id: int):
             )
         except (discord.NotFound, discord.Forbidden):
             pass
+# INICIAR BOT
+bot.run(TOKEN)
