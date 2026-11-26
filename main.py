@@ -1,771 +1,751 @@
 
 import os
+import io
+import re
 import sqlite3
+import asyncio
+import unicodedata
+from datetime import datetime
+from decimal import Decimal
+
 import discord
 from discord.ext import commands
 from discord import app_commands
-from dotenv import load_dotenv
+import qrcode
 
-# =========================================
+# ==========================================
 # NEXUS STORE BOT
-# =========================================
-
-load_dotenv()
+# ==========================================
 
 TOKEN = os.getenv("DISCORD_TOKEN")
+GUILD_ID = os.getenv("GUILD_ID")
+DB_PATH = os.getenv("DATABASE_PATH", "nexus.db")
 
 if not TOKEN:
     raise RuntimeError("Configure DISCORD_TOKEN no Railway.")
 
-# =========================================
-# BANCO DE DADOS
-# =========================================
-
-db = sqlite3.connect("nexus.db")
-db.execute("PRAGMA journal_mode=WAL")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS products (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
-    name TEXT NOT NULL,
-    price REAL NOT NULL,
-    description TEXT
-)
-""")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS tickets (
-    user_id INTEGER,
-    channel_id INTEGER
-)
-""")
-
-db.execute("""
-CREATE TABLE IF NOT EXISTS settings (
-    key TEXT PRIMARY KEY,
-    value TEXT
-)
-""")
-
-db.commit()
-
-
-def get_setting(key, default=""):
-    row = db.execute(
-        "SELECT value FROM settings WHERE key=?",
-        (key,)
-    ).fetchone()
-
-    return row[0] if row else default
-
-
-def set_setting(key, value):
-    db.execute(
-        "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-        (key, str(value))
-    )
-    db.commit()
-
-
-SUPPORT_ROLE_ID = int(get_setting("support_role", "0"))
-TICKET_CATEGORY_ID = int(get_setting("ticket_category", "0"))
-LOG_CHANNEL_ID = int(get_setting("log_channel", "0"))
-
-
-# =========================================
-# BOT
-# =========================================
-
 intents = discord.Intents.default()
-
-bot = commands.Bot(
-    command_prefix="!",
-    intents=intents
-)
+bot = commands.Bot(command_prefix="!", intents=intents)
 
 
-def admin(interaction):
-    return (
-        interaction.guild is not None
-        and interaction.user.guild_permissions.administrator
-    )
+# ==========================================
+# BANCO DE DADOS
+# ==========================================
+
+def connect():
+    con = sqlite3.connect(DB_PATH)
+    con.row_factory = sqlite3.Row
+    return con
 
 
-async def registrar_log(guild, mensagem):
-
-    if not LOG_CHANNEL_ID:
-        return
-
-    channel = guild.get_channel(LOG_CHANNEL_ID)
-
-    if channel:
-        try:
-            await channel.send(mensagem)
-        except discord.HTTPException:
-            pass
-
-
-# =========================================
-# CONFIGURAÇÕES
-# =========================================
-
-@bot.tree.command(
-    name="configurar",
-    description="Configurar os canais e cargos da loja"
-)
-@app_commands.describe(
-    cargo="Selecione o cargo de atendimento",
-    categoria="Selecione a categoria dos tickets tradicionais",
-    logs="Selecione o canal de logs"
-)
-async def configurar(
-    interaction: discord.Interaction,
-    cargo: discord.Role,
-    categoria: discord.CategoryChannel,
-    logs: discord.TextChannel
-):
-
-    if not admin(interaction):
-        return await interaction.response.send_message(
-            "❌ Você não tem permissão.",
-            ephemeral=True
+def initialize():
+    with connect() as con:
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS settings (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
         )
+        """)
 
-    if (
-        cargo >= interaction.guild.me.top_role
-        and cargo != interaction.guild.default_role
-    ):
-        return await interaction.response.send_message(
-            "❌ O cargo do bot precisa estar acima do cargo de atendimento.",
-            ephemeral=True
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS products (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT UNIQUE COLLATE NOCASE,
+            price INTEGER NOT NULL,
+            description TEXT DEFAULT '',
+            stock INTEGER DEFAULT -1
         )
+        """)
 
-    global SUPPORT_ROLE_ID
-    global TICKET_CATEGORY_ID
-    global LOG_CHANNEL_ID
-
-    SUPPORT_ROLE_ID = cargo.id
-    TICKET_CATEGORY_ID = categoria.id
-    LOG_CHANNEL_ID = logs.id
-
-    set_setting("support_role", cargo.id)
-    set_setting("ticket_category", categoria.id)
-    set_setting("log_channel", logs.id)
-
-    embed = discord.Embed(
-        title="⚙️ NEXUS STORE",
-        description="Configurações salvas com sucesso!",
-        color=discord.Color.purple()
-    )
-
-    embed.add_field(
-        name="👥 Atendimento",
-        value=cargo.mention,
-        inline=False
-    )
-
-    embed.add_field(
-        name="📁 Categoria",
-        value=categoria.name,
-        inline=False
-    )
-
-    embed.add_field(
-        name="📝 Logs",
-        value=logs.mention,
-        inline=False
-    )
-
-    await interaction.response.send_message(
-        embed=embed,
-        ephemeral=True
-    )
-
-
-# =========================================
-# PIX
-# =========================================
-
-@bot.tree.command(
-    name="pix",
-    description="Cadastrar ou atualizar o PIX da loja"
-)
-@app_commands.describe(
-    tipo="Tipo da chave PIX",
-    chave="Chave PIX",
-    titular="Nome do titular",
-    banco="Banco ou instituição"
-)
-@app_commands.choices(tipo=[
-    app_commands.Choice(name="CPF", value="CPF"),
-    app_commands.Choice(name="CNPJ", value="CNPJ"),
-    app_commands.Choice(name="E-mail", value="E-mail"),
-    app_commands.Choice(name="Telefone", value="Telefone"),
-    app_commands.Choice(name="Aleatória", value="Aleatória")
-])
-async def pix(
-    interaction: discord.Interaction,
-    tipo: app_commands.Choice[str],
-    chave: str,
-    titular: str,
-    banco: str
-):
-
-    if not admin(interaction):
-        return await interaction.response.send_message(
-            "❌ Apenas administradores podem configurar o PIX.",
-            ephemeral=True
+        con.execute("""
+        CREATE TABLE IF NOT EXISTS orders (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            user_id INTEGER NOT NULL,
+            product TEXT NOT NULL,
+            quantity INTEGER NOT NULL,
+            total INTEGER NOT NULL,
+            status TEXT DEFAULT 'PENDENTE',
+            thread_id INTEGER
         )
-
-    if (
-        not chave.strip()
-        or len(chave) > 200
-        or len(titular) > 100
-        or len(banco) > 100
-    ):
-        return await interaction.response.send_message(
-            "❌ Verifique os dados informados.",
-            ephemeral=True
-        )
-
-    set_setting("pix_type", tipo.value)
-    set_setting("pix_key", chave.strip())
-    set_setting("pix_holder", titular.strip())
-    set_setting("pix_bank", banco.strip())
-
-    embed = discord.Embed(
-        title="💠 PIX CONFIGURADO",
-        description="Dados de pagamento salvos!",
-        color=discord.Color.green()
-    )
-
-    embed.add_field(
-        name="Tipo",
-        value=tipo.value
-    )
-
-    embed.add_field(
-        name="Titular",
-        value=titular
-    )
-
-    embed.add_field(
-        name="Banco",
-        value=banco
-    )
-
-    embed.add_field(
-        name="Chave",
-        value=f"||{chave}||",
-        inline=False
-    )
-
-    await interaction.response.send_message(
-        embed=embed,
-        ephemeral=True
-    )
+        """)
 
 
-# =========================================
-# FECHAR ATENDIMENTO
-# =========================================
-
-class CloseTicketView(discord.ui.View):
-
-    def __init__(self):
-        super().__init__(timeout=None)
-
-    @discord.ui.button(
-        label="Fechar atendimento",
-        emoji="🔒",
-        style=discord.ButtonStyle.danger,
-        custom_id="nexus_ticket_close"
-    )
-    async def fechar(self, interaction, button):
-
-        row = db.execute(
-            "SELECT user_id FROM tickets WHERE channel_id=?",
-            (interaction.channel.id,)
+def setting(key, default=None):
+    with connect() as con:
+        row = con.execute(
+            "SELECT value FROM settings WHERE key=?", (key,)
         ).fetchone()
+        return row["value"] if row else default
 
-        if not row:
-            return await interaction.response.send_message(
-                "❌ Atendimento não encontrado.",
-                ephemeral=True
+
+def save_setting(key, value):
+    with connect() as con:
+        con.execute("""
+        INSERT INTO settings(key,value) VALUES(?,?)
+        ON CONFLICT(key) DO UPDATE SET value=excluded.value
+        """, (key, str(value)))
+
+
+def money(value):
+    return f"R$ {value / 100:.2f}".replace(".", ",")
+
+
+def parse_price(value):
+    value = value.replace("R$", "").replace(" ", "")
+    if "," in value:
+        value = value.replace(".", "").replace(",", ".")
+    price = Decimal(value).quantize(Decimal("0.01"))
+    if price <= 0:
+        raise ValueError("Preço inválido.")
+    return int(price * 100)
+
+
+def is_admin(member):
+    if not isinstance(member, discord.Member):
+        return False
+
+    if member.guild_permissions.administrator:
+        return True
+
+    role_id = setting("admin_role")
+    return bool(
+        role_id and
+        any(r.id == int(role_id) for r in member.roles)
+    )
+
+
+def admin_check():
+    async def check(interaction):
+        if not is_admin(interaction.user):
+            raise app_commands.CheckFailure(
+                "Você não tem permissão para usar este comando."
             )
+        return True
+    return app_commands.check(check)
 
-        role = interaction.guild.get_role(SUPPORT_ROLE_ID)
 
-        is_owner = interaction.user.id == row[0]
+# ==========================================
+# SISTEMA PIX
+# ==========================================
 
-        is_staff = (
-            role is not None
-            and role in interaction.user.roles
+def tlv(tag, value):
+    value = str(value)
+    return f"{tag}{len(value.encode('utf-8')):02d}{value}"
+
+
+def crc16(payload):
+    crc = 0xFFFF
+
+    for byte in payload.encode("utf-8"):
+        crc ^= byte << 8
+
+        for _ in range(8):
+            if crc & 0x8000:
+                crc = ((crc << 1) ^ 0x1021) & 0xFFFF
+            else:
+                crc = (crc << 1) & 0xFFFF
+
+    return f"{crc:04X}"
+
+
+def pix_payload(key, holder, city, cents):
+    holder = unicodedata.normalize(
+        "NFKD", holder
+    ).encode("ascii", "ignore").decode()
+
+    city = unicodedata.normalize(
+        "NFKD", city
+    ).encode("ascii", "ignore").decode()
+
+    holder = re.sub(r"[^A-Za-z0-9 ]", "", holder)[:25]
+    city = re.sub(r"[^A-Za-z0-9 ]", "", city)[:15]
+
+    account = (
+        tlv("00", "br.gov.bcb.pix") +
+        tlv("01", key) +
+        tlv("02", "Nexus Store")
+    )
+
+    payload = (
+        tlv("00", "01") +
+        tlv("01", "12") +
+        tlv("26", account) +
+        tlv("52", "0000") +
+        tlv("53", "986") +
+        tlv("54", f"{cents / 100:.2f}") +
+        tlv("58", "BR") +
+        tlv("59", holder or "NEXUS STORE") +
+        tlv("60", city or "ARACAJU") +
+        tlv("62", tlv("05", "***")) +
+        "6304"
+    )
+
+    return payload + crc16(payload)
+
+
+async def send_pix(channel, cents, ephemeral=False):
+    key = setting("pix_key")
+    holder = setting("pix_holder")
+    city = setting("pix_city", "ARACAJU")
+
+    if not key or not holder:
+        raise ValueError("O PIX ainda não foi configurado.")
+
+    payload = pix_payload(key, holder, city, cents)
+
+    qr = qrcode.make(payload)
+    buffer = io.BytesIO()
+    qr.save(buffer, format="PNG")
+    buffer.seek(0)
+
+    file = discord.File(buffer, filename="pix.png")
+
+    embed = discord.Embed(
+        title="Pagamento PIX",
+        description=(
+            f"**Valor:** {money(cents)}\n"
+            f"**Titular:** {holder}\n"
+            f"**Chave:** `{key}`\n\n"
+            "Escaneie o QR Code ou copie o código abaixo.\n"
+            "Depois envie o comprovante neste atendimento."
+        ),
+        color=discord.Color.blurple()
+    )
+
+    embed.set_image(url="attachment://pix.png")
+    embed.add_field(
+        name="PIX copia e cola",
+        value=f"```{payload}```",
+        inline=False
+    )
+
+    await channel.send(
+        embed=embed,
+        file=file,
+        ephemeral=ephemeral
+    )
+
+
+# ==========================================
+# ATENDIMENTO POR TÓPICOS
+# ==========================================
+
+async def create_thread(guild, user, name):
+    channel_id = setting("support_channel")
+
+    if not channel_id:
+        raise ValueError("Configure o canal com /configurar.")
+
+    channel = guild.get_channel(int(channel_id))
+
+    if not isinstance(channel, discord.TextChannel):
+        raise ValueError("Canal de atendimento inválido.")
+
+    thread = await channel.create_thread(
+        name=name[:100],
+        type=discord.ChannelType.private_thread,
+        invitable=False,
+        auto_archive_duration=1440
+    )
+
+    try:
+        await thread.add_user(user)
+    except Exception:
+        await thread.delete()
+        raise ValueError(
+            "Não consegui adicionar o comprador ao tópico. "
+            "Confira as permissões do bot."
         )
 
-        if not (
-            is_owner
-            or is_staff
-            or admin(interaction)
-        ):
-            return await interaction.response.send_message(
-                "❌ Você não pode fechar este atendimento.",
-                ephemeral=True
-            )
-
-        await interaction.response.send_message(
-            "🔒 Atendimento encerrado. O tópico será apagado.",
-            ephemeral=True
-        )
-
-        await registrar_log(
-            interaction.guild,
-            f"🔒 Atendimento encerrado por {interaction.user.mention}"
-        )
-
-        db.execute(
-            "DELETE FROM tickets WHERE channel_id=?",
-            (interaction.channel.id,)
-        )
-        db.commit()
-
-        await interaction.channel.delete(
-            reason="Atendimento encerrado pelo Nexus Store"
-        )
+    return thread
 
 
-# =========================================
-# TICKETS TRADICIONAIS (SUPORTE)
-# =========================================
+# ==========================================
+# PAINEL DE VENDAS
+# ==========================================
 
-class TicketView(discord.ui.View):
+class StorePanel(discord.ui.View):
 
     def __init__(self):
         super().__init__(timeout=None)
 
     @discord.ui.button(
-        label="Abrir suporte",
-        emoji="🎫",
+        label="Comprar / Atendimento",
+        emoji="🛒",
         style=discord.ButtonStyle.primary,
-        custom_id="nexus_support_open"
+        custom_id="nexus:comprar"
     )
-    async def abrir(self, interaction, button):
-
-        guild = interaction.guild
-
-        existing = db.execute(
-            "SELECT channel_id FROM tickets WHERE user_id=?",
-            (interaction.user.id,)
-        ).fetchone()
-
-        if existing:
-            try:
-                old_channel = await bot.fetch_channel(existing[0])
-
-                return await interaction.response.send_message(
-                    f"Você já possui atendimento: {old_channel.mention}",
-                    ephemeral=True
-                )
-
-            except discord.NotFound:
-                db.execute(
-                    "DELETE FROM tickets WHERE user_id=?",
-                    (interaction.user.id,)
-                )
-                db.commit()
-
-        category = guild.get_channel(TICKET_CATEGORY_ID)
-
-        if not isinstance(category, discord.CategoryChannel):
-            return await interaction.response.send_message(
-                "Configure a categoria usando /configurar.",
-                ephemeral=True
-            )
-
-        role = guild.get_role(SUPPORT_ROLE_ID)
-
-        permissions = {
-            guild.default_role: discord.PermissionOverwrite(
-                view_channel=False
-            ),
-            interaction.user: discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True
-            )
-        }
-
-        if role:
-            permissions[role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True
-            )
-
+    async def comprar_button(self, interaction, button):
         await interaction.response.defer(ephemeral=True)
 
         try:
-            channel = await guild.create_text_channel(
-                name=f"ticket-{interaction.user.name}"[:100],
-                category=category,
-                overwrites=permissions,
-                topic=f"nexus_ticket:{interaction.user.id}"
+            thread = await create_thread(
+                interaction.guild,
+                interaction.user,
+                f"atendimento-{interaction.user.id}"
             )
 
-            db.execute(
-                "INSERT INTO tickets VALUES (?, ?)",
-                (interaction.user.id, channel.id)
-            )
-            db.commit()
-
-            embed = discord.Embed(
-                title="🎫 SUPORTE NEXUS STORE",
-                description=(
-                    f"Olá {interaction.user.mention}!\n"
-                    "Explique como podemos ajudar."
-                ),
-                color=discord.Color.purple()
-            )
-
-            await channel.send(
-                content=role.mention if role else None,
-                embed=embed,
-                view=CloseTicketView()
+            await thread.send(
+                f"Olá {interaction.user.mention}!\n\n"
+                "**Bem-vindo à Nexus Store!**\n"
+                "Use `/listar_produtos` para consultar os produtos.\n"
+                "Use `/comprar` para realizar seu pedido.\n"
+                "Use `/fechar` para encerrar o atendimento."
             )
 
             await interaction.followup.send(
-                f"Ticket criado: {channel.mention}",
+                f"Atendimento criado: {thread.mention}",
                 ephemeral=True
             )
 
-            await registrar_log(
-                guild,
-                f"🎫 Suporte aberto por {interaction.user.mention}"
-            )
-
-        except discord.HTTPException:
+        except Exception as error:
             await interaction.followup.send(
-                "❌ Não consegui criar o atendimento.",
-                ephemeral=True
+                str(error), ephemeral=True
             )
 
 
-@bot.tree.command(
-    name="painel-ticket",
-    description="Publicar painel de suporte tradicional"
-)
-async def painel_ticket(interaction):
+# ==========================================
+# INICIALIZAÇÃO
+# ==========================================
 
-    if not admin(interaction):
-        return await interaction.response.send_message(
-            "❌ Sem permissão.",
-            ephemeral=True
-        )
+@bot.event
+async def on_ready():
+    initialize()
+    bot.add_view(StorePanel())
 
-    embed = discord.Embed(
-        title="🎫 NEXUS STORE | SUPORTE",
-        description="Precisa de ajuda? Abra um atendimento!",
-        color=discord.Color.purple()
-    )
+    try:
+        if GUILD_ID:
+            guild = discord.Object(id=int(GUILD_ID))
+            bot.tree.copy_global_to(guild=guild)
+            await bot.tree.sync(guild=guild)
+        else:
+            await bot.tree.sync()
 
-    await interaction.channel.send(
-        embed=embed,
-        view=TicketView()
-    )
+        print("Comandos sincronizados!")
 
-    await interaction.response.send_message(
-        "✅ Painel publicado!",
-        ephemeral=True
-    )
+    except Exception as error:
+        print("Erro de sincronização:", error)
+
+    print(f"Nexus Store online: {bot.user}")
 
 
-# =========================================
-# ADICIONAR PRODUTOS
-# =========================================
+@bot.tree.error
+async def command_error(interaction, error):
+    message = str(error)
 
-@bot.tree.command(
-    name="produto-adicionar",
-    description="Adicionar produto à loja"
-)
-@app_commands.describe(
-    nome="Nome do produto",
-    preco="Preço em reais",
-    descricao="Descrição do produto"
-)
-async def produto_adicionar(
-    interaction,
-    nome: str,
-    preco: float,
-    descricao: str
+    if isinstance(error, app_commands.CheckFailure):
+        message = str(error) or "Sem permissão."
+    else:
+        print(repr(error))
+        message = "Erro ao executar comando. Verifique as permissões."
+
+    if interaction.response.is_done():
+        await interaction.followup.send(message, ephemeral=True)
+    else:
+        await interaction.response.send_message(message, ephemeral=True)
+
+
+# ==========================================
+# CONFIGURAÇÕES
+# ==========================================
+
+@bot.tree.command(name="configurar", description="Configurar atendimento e equipe")
+@admin_check()
+async def configurar(
+    interaction: discord.Interaction,
+    canal: discord.TextChannel,
+    cargo: discord.Role
 ):
-
-    if not admin(interaction):
-        return await interaction.response.send_message(
-            "❌ Sem permissão.",
-            ephemeral=True
-        )
-
-    if preco <= 0 or len(nome) > 100 or len(descricao) > 1000:
-        return await interaction.response.send_message(
-            "❌ Dados inválidos.",
-            ephemeral=True
-        )
-
-    db.execute(
-        "INSERT INTO products (name, price, description) VALUES (?, ?, ?)",
-        (nome, preco, descricao)
-    )
-
-    db.commit()
+    save_setting("support_channel", canal.id)
+    save_setting("admin_role", cargo.id)
 
     await interaction.response.send_message(
-        f"✅ Produto **{nome}** cadastrado por R$ {preco:.2f}.",
+        f"Canal: {canal.mention}\nCargo: {cargo.mention}",
         ephemeral=True
     )
 
 
-# =========================================
-# LISTAR PRODUTOS
-# =========================================
+@bot.tree.command(name="configurar_pix", description="Configurar chave PIX")
+@admin_check()
+async def configurar_pix(
+    interaction: discord.Interaction,
+    chave: str,
+    titular: str,
+    cidade: str = "ARACAJU"
+):
+    if not 1 <= len(chave) <= 100:
+        await interaction.response.send_message(
+            "Chave inválida.", ephemeral=True
+        )
+        return
 
-@bot.tree.command(
-    name="produtos",
-    description="Listar produtos cadastrados"
-)
-async def produtos(interaction):
+    if not 1 <= len(titular) <= 25 or not 1 <= len(cidade) <= 15:
+        await interaction.response.send_message(
+            "Titular ou cidade com tamanho inválido.",
+            ephemeral=True
+        )
+        return
 
-    products = db.execute(
-        "SELECT id, name, price, description FROM products LIMIT 25"
-    ).fetchall()
+    save_setting("pix_key", chave.strip())
+    save_setting("pix_holder", titular.strip())
+    save_setting("pix_city", cidade.strip())
 
-    embed = discord.Embed(
-        title="🛒 NEXUS STORE | PRODUTOS",
-        color=discord.Color.purple()
+    await interaction.response.send_message(
+        "✅ Chave PIX configurada com sucesso!",
+        ephemeral=True
     )
 
-    for product in products:
+
+@bot.tree.command(name="ver_pix", description="Consultar PIX cadastrado")
+@admin_check()
+async def ver_pix(interaction):
+    key = setting("pix_key")
+    holder = setting("pix_holder")
+
+    if not key:
+        await interaction.response.send_message(
+            "Nenhuma chave cadastrada.", ephemeral=True
+        )
+        return
+
+    await interaction.response.send_message(
+        f"Chave: `{key}`\nTitular: {holder}",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="remover_pix", description="Remover PIX")
+@admin_check()
+async def remover_pix(interaction):
+    with connect() as con:
+        con.execute(
+            "DELETE FROM settings WHERE key IN "
+            "('pix_key','pix_holder','pix_city')"
+        )
+
+    await interaction.response.send_message(
+        "PIX removido.", ephemeral=True
+    )
+
+
+@bot.tree.command(name="pix", description="Gerar cobrança PIX")
+async def pix(
+    interaction: discord.Interaction,
+    valor: str
+):
+    try:
+        cents = parse_price(valor)
+        await interaction.response.defer(ephemeral=True)
+        await send_pix(interaction.followup, cents, ephemeral=True)
+
+    except Exception as error:
+        message = f"Erro: {error}"
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+
+# ==========================================
+# PRODUTOS
+# ==========================================
+
+@bot.tree.command(name="produto", description="Cadastrar produto")
+@admin_check()
+async def produto(
+    interaction: discord.Interaction,
+    nome: str,
+    preco: str,
+    descricao: str = "",
+    estoque: int = -1
+):
+    if estoque < -1:
+        await interaction.response.send_message(
+            "Estoque inválido.", ephemeral=True
+        )
+        return
+
+    try:
+        cents = parse_price(preco)
+    except Exception as error:
+        await interaction.response.send_message(
+            str(error), ephemeral=True
+        )
+        return
+
+    with connect() as con:
+        con.execute("""
+        INSERT INTO products(name,price,description,stock)
+        VALUES(?,?,?,?)
+        ON CONFLICT(name) DO UPDATE SET
+        price=excluded.price,
+        description=excluded.description,
+        stock=excluded.stock
+        """, (nome, cents, descricao, estoque))
+
+    await interaction.response.send_message(
+        f"Produto **{nome}** cadastrado!\n"
+        f"Preço: {money(cents)}",
+        ephemeral=True
+    )
+
+
+@bot.tree.command(name="listar_produtos", description="Listar produtos")
+async def listar_produtos(interaction):
+    with connect() as con:
+        products = con.execute(
+            "SELECT * FROM products ORDER BY name"
+        ).fetchall()
+
+    if not products:
+        await interaction.response.send_message(
+            "Nenhum produto cadastrado.", ephemeral=True
+        )
+        return
+
+    embed = discord.Embed(
+        title="NEXUS STORE",
+        description="Confira nossos produtos:",
+        color=discord.Color.blurple()
+    )
+
+    for p in products[:25]:
+        stock = "Ilimitado" if p["stock"] == -1 else p["stock"]
+
         embed.add_field(
-            name=f"{product[1]} — R$ {product[2]:.2f}",
-            value=product[3] or "Sem descrição",
+            name=f'{p["name"]} - {money(p["price"])}',
+            value=f'{p["description"]}\nEstoque: {stock}',
             inline=False
         )
 
-    if not products:
-        embed.description = "Nenhum produto cadastrado."
+    await interaction.response.send_message(embed=embed)
+
+
+@bot.tree.command(name="estoque", description="Alterar estoque")
+@admin_check()
+async def estoque(
+    interaction: discord.Interaction,
+    nome: str,
+    quantidade: int
+):
+    if quantidade < -1:
+        await interaction.response.send_message(
+            "Use -1 para estoque ilimitado.", ephemeral=True
+        )
+        return
+
+    with connect() as con:
+        result = con.execute(
+            "UPDATE products SET stock=? WHERE name=? COLLATE NOCASE",
+            (quantidade, nome)
+        )
+
+    if result.rowcount == 0:
+        await interaction.response.send_message(
+            "Produto não encontrado.", ephemeral=True
+        )
+        return
 
     await interaction.response.send_message(
-        embed=embed,
-        ephemeral=True
+        "Estoque atualizado!", ephemeral=True
     )
 
 
-# =========================================
-# SISTEMA DE COMPRAS POR TÓPICOS
-# =========================================
+# ==========================================
+# PAINEL
+# ==========================================
 
-class BuyButton(discord.ui.Button):
+@bot.tree.command(name="painel", description="Publicar painel de vendas")
+@admin_check()
+async def painel(
+    interaction: discord.Interaction,
+    titulo: str = "Nexus Store",
+    descricao: str = "Clique abaixo para comprar.",
+    banner: str = ""
+):
+    embed = discord.Embed(
+        title=titulo,
+        description=descricao,
+        color=discord.Color.blurple()
+    )
 
-    def __init__(self, product_id, name):
+    if banner:
+        if not banner.startswith(("https://", "http://")):
+            await interaction.response.send_message(
+                "Informe um link de imagem válido.", ephemeral=True
+            )
+            return
+        embed.set_image(url=banner)
 
-        super().__init__(
-            label=name[:80],
-            style=discord.ButtonStyle.success,
-            custom_id=f"nexus_buy_{product_id}"
+    embed.set_footer(text="Nexus Store | Atendimento")
+
+    await interaction.channel.send(
+        embed=embed,
+        view=StorePanel()
+    )
+
+    await interaction.response.send_message(
+        "Painel publicado!", ephemeral=True
+    )
+
+
+# ==========================================
+# COMPRAS
+# ==========================================
+
+@bot.tree.command(name="comprar", description="Comprar um produto")
+async def comprar(
+    interaction: discord.Interaction,
+    produto: str,
+    quantidade: app_commands.Range[int, 1, 99] = 1
+):
+    await interaction.response.defer(ephemeral=True)
+
+    if not setting("pix_key"):
+        await interaction.followup.send(
+            "A loja ainda não configurou o PIX.", ephemeral=True
+        )
+        return
+
+    with connect() as con:
+        p = con.execute(
+            "SELECT * FROM products WHERE name=? COLLATE NOCASE",
+            (produto,)
+        ).fetchone()
+
+        if not p:
+            await interaction.followup.send(
+                "Produto não encontrado.", ephemeral=True
+            )
+            return
+
+        if p["stock"] != -1 and p["stock"] < quantidade:
+            await interaction.followup.send(
+                "Estoque insuficiente.", ephemeral=True
+            )
+            return
+
+        total = p["price"] * quantidade
+
+        if p["stock"] != -1:
+            con.execute(
+                "UPDATE products SET stock=stock-? WHERE id=?",
+                (quantidade, p["id"])
+            )
+
+        cursor = con.execute("""
+        INSERT INTO orders(user_id,product,quantity,total)
+        VALUES(?,?,?,?)
+        """, (interaction.user.id, p["name"], quantidade, total))
+
+        order_id = cursor.lastrowid
+
+    try:
+        thread = await create_thread(
+            interaction.guild,
+            interaction.user,
+            f"pedido-{order_id}-{interaction.user.id}"
         )
 
-        self.product_id = product_id
-
-    async def callback(self, interaction):
-
-        product = db.execute(
-            "SELECT name, price, description FROM products WHERE id=?",
-            (self.product_id,)
-        ).fetchone()
-
-        if not product:
-            return await interaction.response.send_message(
-                "❌ Produto não encontrado.",
-                ephemeral=True
+        with connect() as con:
+            con.execute(
+                "UPDATE orders SET thread_id=? WHERE id=?",
+                (thread.id, order_id)
             )
 
-        if not isinstance(interaction.channel, discord.TextChannel):
-            return await interaction.response.send_message(
-                "❌ O painel precisa estar em um canal de texto.",
-                ephemeral=True
+        await thread.send(
+            f"{interaction.user.mention}\n"
+            f"**PEDIDO #{order_id}**\n\n"
+            f"Produto: {p['name']}\n"
+            f"Quantidade: {quantidade}\n"
+            f"Total: **{money(total)}**\n\n"
+            "Faça o pagamento e envie o comprovante."
+        )
+
+        await send_pix(thread, total)
+
+        await interaction.followup.send(
+            f"Pedido criado: {thread.mention}",
+            ephemeral=True
+        )
+
+    except Exception as error:
+        with connect() as con:
+            if p["stock"] != -1:
+                con.execute(
+                    "UPDATE products SET stock=stock+? WHERE id=?",
+                    (quantidade, p["id"])
+                )
+            con.execute(
+                "DELETE FROM orders WHERE id=?", (order_id,)
             )
 
-        guild = interaction.guild
+        await interaction.followup.send(
+            f"Não consegui criar o pedido: {error}",
+            ephemeral=True
+        )
 
-        existing = db.execute(
-            "SELECT channel_id FROM tickets WHERE user_id=?",
-            (interaction.user.id,)
+
+# ==========================================
+# APROVAÇÃO DE PAGAMENTO
+# ==========================================
+
+@bot.tree.command(name="aprovar", description="Aprovar pagamento")
+@admin_check()
+async def aprovar(
+    interaction: discord.Interaction,
+    pedido_id: int
+):
+    with connect() as con:
+        order = con.execute(
+            "SELECT * FROM orders WHERE id=?", (pedido_id,)
         ).fetchone()
 
-        if existing:
+        if not order:
+            await interaction.response.send_message(
+                "Pedido não encontrado.", ephemeral=True
+            )
+            return
 
-            try:
-                old_channel = await bot.fetch_channel(existing[0])
+        if order["status"] != "PENDENTE":
+            await interaction.response.send_message(
+                "Pedido já processado.", ephemeral=True
+            )
+            return
 
-                if isinstance(old_channel, discord.Thread):
-                    if old_channel.archived:
-                        await old_channel.edit(
-                            archived=False,
-                            locked=False
-                        )
+        con.execute(
+            "UPDATE orders SET status='APROVADO' WHERE id=?",
+            (pedido_id,)
+        )
 
-                return await interaction.response.send_message(
-                    f"Você já possui um atendimento: {old_channel.mention}",
-                    ephemeral=True
-                )
+    await interaction.response.send_message(
+        f"Pedido #{pedido_id} aprovado!", ephemeral=True
+    )
 
-            except discord.NotFound:
-                db.execute(
-                    "DELETE FROM tickets WHERE user_id=?",
-                    (interaction.user.id,)
-                )
-                db.commit()
-
-        await interaction.response.defer(ephemeral=True)
-
-        thread = None
-
+    if order["thread_id"]:
         try:
-
-            # CRIAR TÓPICO PRIVADO
-            thread = await interaction.channel.create_thread(
-                name=f"compra-{interaction.user.name}"[:100],
-                type=discord.ChannelType.private_thread,
-                invitable=False,
-                auto_archive_duration=1440
+            thread = await interaction.guild.fetch_channel(
+                order["thread_id"]
             )
-
-            # ADICIONAR COMPRADOR
-            await thread.add_user(interaction.user)
-
-            # ADICIONAR ATENDENTES
-            role = guild.get_role(SUPPORT_ROLE_ID)
-
-            if role:
-                for member in role.members:
-
-                    if member.bot or member.id == interaction.user.id:
-                        continue
-
-                    try:
-                        await thread.add_user(member)
-                    except discord.HTTPException:
-                        continue
-
-            # REGISTRAR NO BANCO
-            db.execute(
-                "INSERT INTO tickets VALUES (?, ?)",
-                (interaction.user.id, thread.id)
-            )
-            db.commit()
-
-            # EMBED DA COMPRA
-            embed = discord.Embed(
-                title="🛍️ NEXUS STORE | COMPRA",
-                description=(
-                    f"Olá {interaction.user.mention}!\n\n"
-                    f"**Produto:** {product[0]}\n"
-                    f"**Preço:** R$ {product[1]:.2f}\n"
-                    f"**Descrição:** {product[2] or 'Sem descrição'}\n\n"
-                    "Realize o pagamento utilizando os dados abaixo."
-                ),
-                color=discord.Color.purple()
-            )
-
-            # DADOS PIX
-            pix_key = get_setting("pix_key")
-
-            if pix_key:
-
-                embed.add_field(
-                    name="💠 PAGAMENTO PIX",
-                    value=(
-                        f"**Tipo:** {get_setting('pix_type')}\n"
-                        f"**Chave:** `{pix_key}`\n"
-                        f"**Titular:** {get_setting('pix_holder')}\n"
-                        f"**Banco:** {get_setting('pix_bank')}\n\n"
-                        "Após pagar, envie o comprovante neste tópico."
-                    ),
-                    inline=False
-                )
-
-            else:
-
-                embed.add_field(
-                    name="💠 PAGAMENTO",
-                    value="PIX ainda não configurado. Entre em contato com o atendimento.",
-                    inline=False
-                )
-
             await thread.send(
-                content=interaction.user.mention,
-                embed=embed,
-                view=CloseTicketView()
+                "✅ Pagamento confirmado pela equipe!"
             )
-
-            await interaction.followup.send(
-                f"✅ Sua compra foi iniciada!\n{thread.mention}",
-                ephemeral=True
-            )
-
-            await registrar_log(
-                guild,
-                f"🛒 Compra iniciada por {interaction.user.mention}: {product[0]}"
-            )
-
-        except discord.Forbidden:
-
-            if thread:
-                try:
-                    await thread.delete()
-                except discord.HTTPException:
-                    pass
-
-            await interaction.followup.send(
-                "❌ Não tenho permissão para criar tópicos privados ou adicionar membros.",
-                ephemeral=True
-            )
-
-        except discord.HTTPException as error:
-
-            if thread:
-                try:
-                    await thread.delete()
-                except discord.HTTPException:
-                    pass
-
-            db.execute(
-                "DELETE FROM tickets WHERE channel_id=?",
-                (thread.id if thread else 0,)
-            )
-            db.commit()
-
-            await interaction.followup.send(
-                f"❌ Erro ao criar compra: {error}",
-                ephemeral=True
-            )
+        except (discord.NotFound, discord.Forbidden):
+            pass
 
 
-class ShopView(discord.ui.View):
+@bot.tree.command(name="rejeitar", description="Rejeitar pagamento")
+@admin_check()
+async def rejeitar(
+    interaction: discord.Interaction,
+    pedido_id: int,
+    motivo: str = "Pagamento não confirmado"
+):
+    with connect() as con:
+        order = con.execute(
+            "SELECT * FROM orders WHERE id=?", (pedido_id,)
+        ).fetchone()
 
-    def __init__(self, products):
-
-        super().__init__(timeout=None)
-
-        for product in products[:25]:
-            self.add_item(
-                BuyButton(product[0], product[1])
-            )
-
-
-# =========================================
-# PAINEL DE VENDAS
-# =========================================
-
-@bot.tree.command(
-    name="painel-vendas",
-    description="Publicar painel de 
+        if not order or order["status"] != "PENDENTE":
+            await interaction.response.send_message(
+                "Pedido não enco
