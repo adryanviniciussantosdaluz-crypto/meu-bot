@@ -1136,4 +1136,4 @@ async def produto(
     )
 
 
-@bot.tree.command(name="listar_paineis"
+@bot.tree.command(name="listar_paineis", description="Lista todos os painéis")
