@@ -752,6 +752,7 @@ async def comprar(
 # APROVAÇÃO DE PAGAMENTO
 # ==========================================
 
+
 @bot.tree.command(name="aprovar", description="Aprovar pagamento")
 @admin_check()
 async def aprovar(interaction, pedido_id: int):
@@ -763,9 +764,35 @@ async def aprovar(interaction, pedido_id: int):
 
         if not order:
             await interaction.response.send_message(
-                "Pedido não encontrado.", ephemeral=True
+                "Pedido não encontrado.",
+                ephemeral=True
             )
             return
 
         if order["status"] != "PENDENTE":
-  
+            await interaction.response.send_message(
+                "Pedido já processado.",
+                ephemeral=True
+            )
+            return
+
+        con.execute(
+            "UPDATE orders SET status='APROVADO' WHERE id=?",
+            (pedido_id,)
+        )
+
+    await interaction.response.send_message(
+        f"✅ Pedido #{pedido_id} aprovado!",
+        ephemeral=True
+    )
+
+    if order["thread_id"]:
+        try:
+            thread = await interaction.guild.fetch_channel(
+                order["thread_id"]
+            )
+            await thread.send(
+                "✅ Pagamento confirmado pela equipe!"
+            )
+        except (discord.NotFound, discord.Forbidden):
+            pass
