@@ -1136,4 +1136,13 @@ async def produto(
     )
 
 
-@bot.tree.command(name="listar_paineis", description="Lista todos os painéis")
+
+@bot.tree.command(
+    name="listar_paineis",
+    description="Lista todos os paineis"
+)
+async def listar_paineis(interaction: discord.Interaction):
+    await interaction.response.send_message(
+        "Lista de paineis.",
+        ephemeral=True
+    )
